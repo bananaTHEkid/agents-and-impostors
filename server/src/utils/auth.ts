@@ -30,7 +30,8 @@ export const generateLobbyToken = (lobbyId: string, username: string, lobbyCode:
 /**
  * Verifies a JWT and ensures it matches expected lobby/username
  */
-export const verifyLobbyToken = (token: string, expectedLobbyId: string, expectedUsername: string): boolean => {
+export const verifyLobbyToken = (token: unknown, expectedLobbyId: string, expectedUsername: string): boolean => {
+  if (typeof token !== 'string') return false;
   try {
     const decoded = jwt.verify(token, signingSecret) as LobbyAccessToken & jwt.JwtPayload;
     return decoded.lobbyId === expectedLobbyId && decoded.username === expectedUsername;
