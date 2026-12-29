@@ -1,8 +1,9 @@
 import sqlite3 from "sqlite3";
 import { open, Database } from "sqlite";
+import { GameError } from "../game-logic/types";
 
 let dbInstance: Database | null = null;
-let transactionQueue: Promise<void> = Promise.resolve();
+let transactionQueue: Promise<unknown> = Promise.resolve();
 
 /**
  * Initializes the database.
@@ -10,100 +11,66 @@ let transactionQueue: Promise<void> = Promise.resolve();
  */
 export const initDB = async (useMemory = false) => {
     try {
-        dbInstance = await open({
+        const db = await open({
             filename: useMemory ? ":memory:" : "database.sqlite",
             driver: sqlite3.Database
         });
+        await dropOutdatedTables(db);
+        await db.run("PRAGMA foreign_keys = ON");
 
-        // Test databases are isolated per run; persistent databases must retain
-        // active lobbies so reconnects survive a server restart.
-        if (useMemory) {
-            await dbInstance.run("DROP TABLE IF EXISTS votes");
-            await dbInstance.run("DROP TABLE IF EXISTS players");
-            await dbInstance.run("DROP TABLE IF EXISTS lobbies");
-            await dbInstance.run("DROP TABLE IF EXISTS rounds");
-            await dbInstance.run("DROP TABLE IF EXISTS connection_sessions");
-        }
-        await dbInstance.run("PRAGMA foreign_keys = ON");
-
-        // Create tables
-        await dbInstance.run(`
+        await db.run(`
             CREATE TABLE IF NOT EXISTS lobbies (
                 id TEXT PRIMARY KEY,
                 lobby_code TEXT UNIQUE,
                 status TEXT CHECK(status IN ('waiting', 'playing', 'completed')),
                 phase TEXT CHECK(phase IN ('waiting', 'team_assignment', 'operation_assignment', 'voting', 'completed')),
-                current_round INTEGER DEFAULT 1,
-                total_rounds INTEGER DEFAULT 1,
-                host_username TEXT
+                host_username TEXT,
+                results TEXT
             )
         `);
-
-        // Upgrade databases created before host ownership was introduced.
-        const lobbyColumns = await dbInstance.all("PRAGMA table_info(lobbies)");
-        if (!lobbyColumns.some((column: { name: string }) => column.name === 'host_username')) {
-            await dbInstance.run("ALTER TABLE lobbies ADD COLUMN host_username TEXT");
-        }
-
-        await dbInstance.run(`
-            CREATE TABLE IF NOT EXISTS rounds (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lobby_id TEXT,
-                round_number INTEGER,
-                winner TEXT,
-                completed BOOLEAN DEFAULT 0,
-                FOREIGN KEY (lobby_id) REFERENCES lobbies(id)
-            )
-        `);
-
-        await dbInstance.run(`
+        await db.run(`
             CREATE TABLE IF NOT EXISTS players (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT,
                 lobby_id TEXT,
-                team TEXT,
+                team TEXT DEFAULT '',
                 operation TEXT,
                 operation_info TEXT,
-                eliminated INTEGER DEFAULT 0,
-                win_status TEXT,
-                operation_assigned INTEGER DEFAULT 0,   -- NEW: Has the player received their assignment?
-                operation_accepted INTEGER DEFAULT 0,   -- NEW: Has the player accepted their assignment?
+                operation_accepted INTEGER DEFAULT 0,
+                absent INTEGER DEFAULT 0,
                 FOREIGN KEY (lobby_id) REFERENCES lobbies(id)
             )
         `);
-
-        await dbInstance.run(`
+        await db.run(`
             CREATE TABLE IF NOT EXISTS votes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 lobby_id TEXT,
                 voter TEXT,
                 target TEXT,
-                round_number INTEGER,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (lobby_id) REFERENCES lobbies(id)
             )
         `);
 
-        await dbInstance.run(`
-            CREATE TABLE IF NOT EXISTS connection_sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                socket_id TEXT UNIQUE,
-                username TEXT,
-                lobby_id TEXT,
-                lobby_code TEXT,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                last_heartbeat DATETIME DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (lobby_id) REFERENCES lobbies(id)
-            )
-        `);
-
+        dbInstance = db;
         console.log("Datenbank erfolgreich initialisiert");
-        return dbInstance;
+        return db;
     } catch (error) {
         console.error("Fehler beim Initialisieren der Datenbank:", error);
         throw error;
     }
 };
+
+/**
+ * The database only holds lobbies that are open right now. Lobbies written by
+ * an earlier version cannot be continued, so their tables are recreated.
+ */
+async function dropOutdatedTables(db: Database) {
+    const columns: Array<{ name: string }> = await db.all("PRAGMA table_info(players)");
+    if (!columns.length || columns.some(({ name }) => name === "absent")) return;
+    for (const table of ["connection_sessions", "votes", "rounds", "players", "lobbies"]) {
+        await db.run(`DROP TABLE IF EXISTS ${table}`);
+    }
+}
 
 /**
  * Gets the database instance.
@@ -116,36 +83,25 @@ export const getDB = () => {
 };
 
 /**
- * Executes a transaction - ensures atomic operations
- * @param callback - Async function containing database operations
- * @returns Result of the callback or null if transaction fails
+ * Runs the callback in a transaction. Callbacks run strictly one after another,
+ * so two players acting at the same moment cannot overtake each other.
+ * Do not nest calls: the inner one would wait for the outer one forever.
  */
-export const withTransaction = async <T>(
-    callback: (db: Database) => Promise<T>
-): Promise<T | null> => {
-    const db = getDB();
-    let release!: () => void;
-    const queued = new Promise<void>((resolve) => {
-        release = resolve;
-    });
-    const previous = transactionQueue;
-    transactionQueue = previous.then(() => queued);
-
-    await previous;
-    try {
+export const withTransaction = <T>(callback: (db: Database) => Promise<T>): Promise<T> => {
+    const run = async () => {
+        const db = getDB();
         await db.exec("BEGIN TRANSACTION");
-        const result = await callback(db);
-        await db.exec("COMMIT");
-        return result;
-    } catch (error) {
         try {
+            const result = await callback(db);
+            await db.exec("COMMIT");
+            return result;
+        } catch (error) {
             await db.exec("ROLLBACK");
-        } catch (rollbackError) {
-            console.error("Transaktion konnte nicht zurückgesetzt werden:", rollbackError);
+            if (!(error instanceof GameError)) console.error("Transaktion fehlgeschlagen, wird zurückgesetzt:", error);
+            throw error;
         }
-        console.error("Transaktion fehlgeschlagen, wird zurückgesetzt:", error);
-        throw error;
-    } finally {
-        release();
-    }
+    };
+    const result = transactionQueue.then(run);
+    transactionQueue = result.catch(() => undefined);
+    return result;
 };

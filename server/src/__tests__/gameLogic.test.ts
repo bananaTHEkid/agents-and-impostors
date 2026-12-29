@@ -1,234 +1,120 @@
-import { initDB, getDB } from '../db/db';
-import { assignTeamsAndOperations, calculateRoundResults } from '../game-logic/gameService';
-import { GAME_CONFIG, OPERATION_CONFIG } from '../game-logic/config';
-import { RoundResult } from '../game-logic/types';
-import { getPublicOperationName } from '../socket';
+import { OPERATIONS } from '../game-logic/config';
+import { applyTeamChanges, assignTeamsAndOperations, Assignment, calculateResults } from '../game-logic/gameService';
+import { Team } from '../game-logic/types';
+import { normalizeUsername, validateUsername } from '../utils/validators';
 
-const fakeIo = {
-  to: () => ({ emit: jest.fn() })
-} as any;
+const names = (count: number) => Array.from({ length: count }, (_, index) => `p${index + 1}`);
 
-const noopSocketLookup = () => undefined;
+const player = (username: string, team: Team, operation = 'secret tip', targets?: string[]): Assignment =>
+  ({ username, team, operation, info: { targets } });
 
-describe('public operation names', () => {
-  it('masks hidden operations while preserving public operation names', () => {
-    expect(getPublicOperationName('secret tip')).toBe('versteckte Operation');
-    expect(getPublicOperationName('secret intel')).toBe('secret intel');
-    expect(getPublicOperationName()).toBe('unbekannte Operation');
+const wonBy = (players: Assignment[], votes: Record<string, string>) =>
+  Object.fromEntries(calculateResults(players, votes).players.map(({ username, won }) => [username, won]));
+
+describe('Verteilung zum Spielstart', () => {
+  it.each([0, 4, 11])('lehnt %i Spieler ab', count => {
+    expect(() => assignTeamsAndOperations(names(count))).toThrow('5 bis 10 Spieler');
+  });
+
+  it.each([[5, 2, 1], [6, 2, 1], [7, 3, 2], [8, 3, 2], [9, 3, 2], [10, 3, 3]])(
+    'verteilt bei %i Spielern %i Hochstapler und %i Siegziel-Operationen, keine doppelt',
+    (count, impostors, winOperations) => {
+      for (let run = 0; run < 50; run++) {
+        const result = assignTeamsAndOperations(names(count));
+        expect(result.map(({ username }) => username).sort()).toEqual(names(count).sort());
+        expect(result.filter(({ team }) => team === 'impostor')).toHaveLength(impostors);
+        expect(result.filter(({ operation }) => OPERATIONS[operation].changesWin)).toHaveLength(winOperations);
+        expect(new Set(result.map(({ operation }) => operation)).size).toBe(count);
+        expect(result.every(({ info }) => !!info.message && !info.message.includes('undefined'))).toBe(true);
+      }
+    }
+  );
+
+  it('lässt bei 5 Spielern Operationen weg, die Teams verschieben', () => {
+    for (let run = 0; run < 100; run++) {
+      expect(assignTeamsAndOperations(names(5)).some(({ operation }) => OPERATIONS[operation].changesTeam)).toBe(false);
+    }
+  });
+
+  it('verrät über die Operation nicht das Team', () => {
+    const teams = new Set<Team>();
+    for (let run = 0; run < 200; run++) {
+      assignTeamsAndOperations(names(5)).filter(({ operation }) => OPERATIONS[operation].changesWin).forEach(({ team }) => teams.add(team));
+    }
+    expect(teams).toEqual(new Set(['agent', 'impostor']));
   });
 });
 
-describe('game start assignment', () => {
-  beforeEach(async () => {
-    await initDB(true);
-    jest.spyOn(Math, 'random').mockReturnValue(0.25);
+describe('Auswertung', () => {
+  const table = [player('a1', 'agent'), player('a2', 'agent'), player('a3', 'agent'), player('i1', 'impostor'), player('i2', 'impostor')];
+
+  it('lässt die Agenten gewinnen, wenn ein Hochstapler herausgewählt wird', () => {
+    const result = calculateResults(table, { a1: 'i1', a2: 'i1', i1: 'a1' });
+    expect(result).toMatchObject({ eliminated: 'i1', winner: 'agent' });
   });
 
-  afterEach(() => {
-    jest.restoreAllMocks();
+  it('lässt die Hochstapler gewinnen, wenn ein Agent herausgewählt wird', () => {
+    const result = calculateResults(table, { a2: 'a1', i1: 'a1', a1: 'i1' });
+    expect(result).toMatchObject({ eliminated: 'a1', winner: 'impostor' });
   });
 
-  it.each([0, 4, 11])('rejects an unsupported player count (%i)', async (count) => {
-    await expect(assignTeamsAndOperations(
-      'lobby-1',
-      Array.from({ length: count }, (_, index) => `p${index}`),
-      fakeIo,
-      noopSocketLookup
-    )).rejects.toThrow('Invalid number of players');
+  it('wählt bei Gleichstand niemanden heraus und lässt die Hochstapler gewinnen', () => {
+    const result = calculateResults(table, { a1: 'i1', a2: 'i1', i1: 'a1', i2: 'a1' });
+    expect(result).toMatchObject({ eliminated: null, winner: 'impostor' });
   });
 
-  async function seedLobby(players: string[]) {
-    const db = getDB();
-    await db.run(
-      "INSERT INTO lobbies (id, lobby_code, status, phase, current_round, total_rounds) VALUES (?, ?, 'waiting', 'waiting', 0, 1)",
-      ['lobby-1', 'ABC123']
-    );
-    for (const username of players) {
-      await db.run(
-        "INSERT INTO players (username, lobby_id, team, eliminated, operation, operation_info, win_status) VALUES (?, ?, '', 0, NULL, NULL, NULL)",
-        [username, 'lobby-1']
-      );
-    }
-  }
-
-  it('assigns two impostors and three agents for a five-player game', async () => {
-    const players = ['p1', 'p2', 'p3', 'p4', 'p5'];
-    await seedLobby(players);
-
-    const result = await assignTeamsAndOperations('lobby-1', players, fakeIo, noopSocketLookup);
-    const rows = await getDB().all('SELECT username, team, operation FROM players ORDER BY username');
-
-    expect(rows.filter((row: any) => row.team === 'impostor')).toHaveLength(2);
-    expect(rows.filter((row: any) => row.team === 'agent')).toHaveLength(3);
-    expect(rows).toHaveLength(5);
-    expect(result.playerOperations).toHaveLength(5);
-    expect(rows.every((row: any) => GAME_CONFIG.OPERATIONS.some(operation => operation.name === row.operation))).toBe(true);
-    expect(rows.some((row: any) => ['spy transfer', 'sleeper agent', 'defector'].includes(row.operation))).toBe(false);
+  it('Sündenbock gewinnt nur, wenn er herausgewählt wird', () => {
+    const players = [player('goat', 'agent', 'scapegoat'), ...table];
+    expect(wonBy(players, { a1: 'goat', a2: 'goat' })).toMatchObject({ goat: true, a1: false, i1: true });
+    expect(wonBy(players, { a1: 'i1', a2: 'i1' })).toMatchObject({ goat: false, a1: true });
   });
 
-  it('assigns three impostors and includes two win-condition operations for seven players', async () => {
-    const players = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'];
-    await seedLobby(players);
+  it('Groll gewinnt zusätzlich, wenn das Ziel herausgewählt wird', () => {
+    const players = [player('g', 'impostor', 'grudge', ['a1']), player('h', 'impostor', 'grudge', ['i1']), ...table];
+    expect(wonBy(players, { a2: 'i1', a3: 'i1' })).toMatchObject({ g: false, h: true });
+  });
 
-    await assignTeamsAndOperations('lobby-1', players, fakeIo, noopSocketLookup);
-    const rows = await getDB().all('SELECT team, operation FROM players');
-    const winOperations = new Set(['grudge', 'infatuation', 'scapegoat', 'sleeper agent', 'defector', 'spy transfer']);
+  it('Verliebtheit teilt das Ergebnis der anderen Person, auch das des Sündenbocks', () => {
+    const players = [player('love', 'agent', 'infatuation', ['goat']), player('goat', 'agent', 'scapegoat'), ...table];
+    expect(wonBy(players, { a1: 'goat', a2: 'goat' }).love).toBe(true);
+    expect(wonBy(players, { a1: 'i1', a2: 'i1' }).love).toBe(false);
+  });
 
-    expect(rows.filter((row: any) => row.team === 'impostor')).toHaveLength(3);
-    expect(rows.filter((row: any) => row.team === 'agent')).toHaveLength(4);
-    expect(rows.filter((row: any) => winOperations.has(row.operation))).toHaveLength(2);
+  it('dreht das Team des Schläferagenten und zieht die Agentenübertragung nach', () => {
+    const players = [
+      player('spy', 'impostor', 'spy transfer', ['sleeper']),
+      player('idle', 'impostor', 'spy transfer'),
+      player('sleeper', 'impostor', 'sleeper agent'),
+    ];
+    expect(applyTeamChanges(players)).toEqual({ sleeper: 'agent', spy: 'agent', idle: 'impostor' });
   });
 });
 
-describe('operation rules', () => {
-  beforeEach(async () => {
-    await initDB(true);
-    await getDB().run(
-      "INSERT INTO lobbies (id, lobby_code, status, phase) VALUES ('lobby-1', 'ABC123', 'playing', 'voting')"
-    );
+describe('Hinweise', () => {
+  const teams: Record<string, Team> = { me: 'agent', a: 'agent', b: 'impostor' };
+
+  it('Dänischer Geheimdienst nennt beide Teams', () => {
+    expect(OPERATIONS['danish intelligence'].resolve!('me', ['a', 'b'], teams).message).toBe('a ist Agent. b ist Hochstapler.');
   });
 
-  describe('one-round voting rules', () => {
-    beforeEach(async () => {
-      await initDB(true);
-      await getDB().run(
-        "INSERT INTO lobbies (id, lobby_code, status, phase, current_round) VALUES ('lobby-1', 'ABC123', 'playing', 'voting', 1)"
-      );
-    });
-
-    async function seedVotingPlayer(username: string, team: string, operation: string | null = null, info: object | null = null) {
-      await getDB().run(
-        "INSERT INTO players (username, lobby_id, team, operation, operation_info) VALUES (?, 'lobby-1', ?, ?, ?)",
-        [username, team, operation, info ? JSON.stringify(info) : null]
-      );
-    }
-
-    async function addVote(voter: string, target: string) {
-      await getDB().run(
-        "INSERT INTO votes (lobby_id, voter, target, round_number) VALUES ('lobby-1', ?, ?, 1)",
-        [voter, target]
-      );
-    }
-
-    it('eliminates exactly one agent and awards the base win to impostors', async () => {
-      await seedVotingPlayer('agent-voted', 'agent');
-      await seedVotingPlayer('agent-2', 'agent');
-      await seedVotingPlayer('impostor', 'impostor');
-      await addVote('agent-2', 'agent-voted');
-      await addVote('impostor', 'agent-voted');
-      await addVote('agent-voted', 'impostor');
-
-      const result = await calculateRoundResults('lobby-1');
-
-      expect(result.eliminatedPlayers).toEqual(['agent-voted']);
-      expect(result.winner).toBe('impostor');
-    });
-
-    it('eliminates exactly one impostor and awards the base win to agents', async () => {
-      await seedVotingPlayer('agent-1', 'agent');
-      await seedVotingPlayer('agent-2', 'agent');
-      await seedVotingPlayer('impostor-voted', 'impostor');
-      await addVote('agent-1', 'impostor-voted');
-      await addVote('agent-2', 'impostor-voted');
-      await addVote('impostor-voted', 'agent-1');
-
-      const result = await calculateRoundResults('lobby-1');
-
-      expect(result.eliminatedPlayers).toEqual(['impostor-voted']);
-      expect(result.winner).toBe('agent');
-    });
-
-    it('awards impostors the win and eliminates nobody on a tie', async () => {
-      await seedVotingPlayer('agent-1', 'agent');
-      await seedVotingPlayer('agent-2', 'agent');
-      await seedVotingPlayer('impostor-1', 'impostor');
-      await seedVotingPlayer('impostor-2', 'impostor');
-      await addVote('agent-1', 'impostor-1');
-      await addVote('agent-2', 'impostor-2');
-      await addVote('impostor-1', 'agent-1');
-      await addVote('impostor-2', 'agent-2');
-
-      const result = await calculateRoundResults('lobby-1');
-
-      expect(result.eliminatedPlayers).toEqual([]);
-      expect(result.winner).toBe('impostor');
-    });
-
-    it('applies personal operation outcomes without changing the global winner', async () => {
-      await seedVotingPlayer('scapegoat', 'agent', 'scapegoat');
-      await seedVotingPlayer('agent-2', 'agent');
-      await seedVotingPlayer('impostor', 'impostor');
-      await addVote('agent-2', 'scapegoat');
-      await addVote('impostor', 'scapegoat');
-      await addVote('scapegoat', 'impostor');
-
-      const result = await calculateRoundResults('lobby-1');
-      const row = await getDB().get(
-        "SELECT win_status FROM players WHERE lobby_id = 'lobby-1' AND username = 'scapegoat'"
-      );
-
-      expect(result.winner).toBe('impostor');
-      expect(row.win_status).toBe('win');
+  it('Begegnung sagt beiden dasselbe', () => {
+    expect(OPERATIONS['unfortunate encounter'].resolve!('me', ['b'], teams)).toEqual({
+      message: 'Von dir und b ist mindestens einer Hochstapler.',
+      note: 'Begegnung mit me: Von dir und me ist mindestens einer Hochstapler.',
     });
   });
+});
 
-  async function seedPlayer(username: string, team: string, operation: string, info: object) {
-    await getDB().run(
-      "INSERT INTO players (username, lobby_id, team, operation, operation_info) VALUES (?, 'lobby-1', ?, ?, ?)",
-      [username, team, operation, JSON.stringify(info)]
-    );
-  }
-
-  it('marks a grudge holder as a winner when the target is eliminated', async () => {
-    await seedPlayer('grudge-holder', 'agent', 'grudge', { grudgeTarget: 'target' });
-    await seedPlayer('target', 'impostor', 'secret tip', {});
-
-    const round: RoundResult = {
-      winner: 'agent',
-      eliminatedPlayers: ['target'],
-      votes: { voter: 'target' },
-      roundNumber: 1
-    };
-    await OPERATION_CONFIG.grudge.modifyWinCondition!(
-      'lobby-1', ['grudge-holder', 'target'], round.votes,
-      { 'grudge-holder': 'agent', target: 'impostor' }, getDB(), round
-    );
-
-    const row = await getDB().get('SELECT win_status, operation_info FROM players WHERE username = ?', ['grudge-holder']);
-    expect(row.win_status).toBe('win');
-    expect(JSON.parse(row.operation_info).grudgeTriggered).toBe(true);
+describe('Namen', () => {
+  it.each(['Jörg', 'Max M', 'Anna-Lena', 'Zoë', 'p1', 'J.R.'])('erlaubt %s', name => {
+    expect(validateUsername(normalizeUsername(name))).toBe(true);
   });
 
-  it('reveals both teams for Danish intelligence when both targets are agents', async () => {
-    await seedPlayer('investigator', 'agent', 'danish intelligence', { targetPlayer1: 'one', targetPlayer2: 'two' });
-    await seedPlayer('one', 'agent', 'secret tip', {});
-    await seedPlayer('two', 'agent', 'secret tip', {});
-
-    await OPERATION_CONFIG['danish intelligence'].modifyWinCondition!(
-      'lobby-1', ['investigator', 'one', 'two'], {},
-      { investigator: 'agent', one: 'agent', two: 'agent' }, getDB()
-    );
-
-    const row = await getDB().get('SELECT operation_info FROM players WHERE username = ?', ['investigator']);
-    const info = JSON.parse(row.operation_info);
-    expect(info.revealed.target1Team).toBe('agent');
-    expect(info.revealed.target2Team).toBe('agent');
+  it.each(['', ' ', 'x', '--', '<b>hi</b>', 'a'.repeat(21), undefined, 7])('lehnt %p ab', name => {
+    expect(validateUsername(normalizeUsername(name))).toBe(false);
   });
 
-  it('transfers the spy holder to the selected target team exactly once', async () => {
-    await seedPlayer('spy', 'agent', 'spy transfer', { payload: { targetPlayer: 'target' } });
-    await seedPlayer('target', 'impostor', 'secret tip', {});
-
-    const teams = { spy: 'agent', target: 'impostor' };
-    await OPERATION_CONFIG['spy transfer'].modifyWinCondition!(
-      'lobby-1', ['spy', 'target'], {}, teams, getDB()
-    );
-    await OPERATION_CONFIG['spy transfer'].modifyWinCondition!(
-      'lobby-1', ['spy', 'target'], {}, teams, getDB()
-    );
-
-    const row = await getDB().get('SELECT team, operation_info FROM players WHERE username = ?', ['spy']);
-    expect(row.team).toBe('impostor');
-    expect(JSON.parse(row.operation_info).transferApplied).toBe(true);
+  it('fasst Leerzeichen zusammen', () => {
+    expect(normalizeUsername('  Max   M ')).toBe('Max M');
   });
 });
