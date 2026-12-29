@@ -39,7 +39,7 @@ const Results: React.FC<GameScreenProps> = ({ state, isConnected, error, returnT
           <li key={username} className="flex items-start justify-between gap-3 px-4 py-3">
             <div className="min-w-0">
               <p className="break-words font-semibold">{username}{username === me.username && <span className="font-normal text-slate-600"> (du)</span>}</p>
-              <p className="text-sm text-slate-700">{TEAM_NAME[team]}, Operation: {operationLabel(operation)}</p>
+              <p className="text-sm text-slate-700">{TEAM_NAME[team]} ({operationLabel(operation)})</p>
               <p className="break-words text-sm text-slate-700">{votes[username] ? `Stimme für ${votes[username]}` : 'Keine Stimme abgegeben'}</p>
             </div>
             <span className={`shrink-0 rounded-lg px-2 py-1 text-sm font-semibold ${won ? 'bg-emerald-100 text-emerald-900' : 'bg-slate-200 text-slate-800'}`}>
