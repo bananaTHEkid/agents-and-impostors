@@ -1,33 +1,15 @@
-// src/stories/LandingPage.stories.tsx
-import type { Meta, StoryObj } from "@storybook/react";
-import type { ComponentType } from "react";
-import LandingPage from "../components/LandingPage";
-import { SocketContext } from "@/contexts/SocketContext";
+import type { Meta, StoryObj } from '@storybook/react-vite';
+import LandingPage from '../components/LandingPage';
 
 const meta: Meta<typeof LandingPage> = {
-  title: "Screens/LandingPage",
+  title: 'Screens/LandingPage',
   component: LandingPage,
-  parameters: { layout: "fullscreen" },
+  parameters: { layout: 'fullscreen' },
+  args: { isConnected: true, error: '', onCreate: async () => undefined, onJoin: async () => undefined },
 };
 export default meta;
 type Story = StoryObj<typeof LandingPage>;
 
-const mockSocket = {
-  emit: () => {},
-  on: () => {},
-  off: () => {},
-  connected: true,
-};
-
-export const Default: Story = {
-  decorators: [
-    (Story: ComponentType) => (
-      <SocketContext.Provider value={{ socket: mockSocket as any, isConnected: true, connect: () => {}, disconnect: () => {} }}>
-        <Story />
-      </SocketContext.Provider>
-    ),
-  ],
-  args: {
-    onJoinGame: (code: string) => console.log("join", code),
-  },
-};
+export const Default: Story = {};
+export const Connecting: Story = { args: { isConnected: false } };
+export const WithError: Story = { args: { error: 'Diese Lobby gibt es nicht. Prüfe den Code.' } };

@@ -1,10 +1,7 @@
 @import "tailwindcss";
 
-/* Ensure consistent full-height layout across browsers & headless */
-html, body, #root {
-	height: 100%;
-}
 body {
-	overflow-y: auto;
+	background-color: var(--color-indigo-50);
+	color: var(--color-slate-900);
+	-webkit-tap-highlight-color: transparent;
 }
-

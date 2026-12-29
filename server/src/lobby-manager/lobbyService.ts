@@ -200,6 +200,32 @@ export async function submitVote(db: Database, lobbyId: string, username: string
   await advance(db, lobbyId);
 }
 
+/**
+ * Wer gerade nicht verbunden ist und worauf sich die Geduld bezieht.
+ *
+ * In einer Runde zählt die Zeit erst, wenn nur noch Abwesende fehlen. Sonst
+ * würde eine Abstimmung mit der ersten Stimme enden, nur weil beim Reden alle
+ * Handys gesperrt sind.
+ */
+export async function findMissing(db: Database, lobbyId: string, isConnected: (username: string) => boolean) {
+  const lobby = await getLobby(db, lobbyId);
+  const present = (await getPlayers(db, lobbyId)).filter(player => !player.absent);
+  const away = present.filter(player => !isConnected(player.username)).map(player => player.username);
+  if (lobby.status !== 'playing') return { missing: away, waitingFor: null, mostAreDone: true };
+
+  const votes = await getVotes(db, lobbyId);
+  const isDone = (player: PlayerRow) => (lobby.phase === GamePhase.VOTING ? !!votes[player.username] : !!player.operation_accepted);
+  const done = present.filter(isDone);
+  const missing = present.filter(player => !isDone(player)).map(player => player.username);
+  const someoneWaits = done.some(player => isConnected(player.username));
+  if (!someoneWaits || !missing.every(name => away.includes(name))) return { missing: [], waitingFor: null, mostAreDone: true };
+  return {
+    missing,
+    waitingFor: `${lobby.phase}: ${missing.join('|')}`,
+    mostAreDone: done.length * 2 > present.length,
+  };
+}
+
 /** Geht zur nächsten Phase, sobald alle Anwesenden fertig sind. */
 async function advance(db: Database, lobbyId: string) {
   const lobby = await getLobby(db, lobbyId);

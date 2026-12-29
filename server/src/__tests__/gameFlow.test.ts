@@ -37,6 +37,8 @@ const until = async (condition: () => boolean, what: string, ms = 3000) => {
   }
 };
 
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
 class Player {
   socket!: Socket;
   state!: ClientState;
@@ -77,6 +79,12 @@ async function lobby(count: number, name = 'Spieler') {
   for (let index = 2; index <= count; index++) players.push(new Player(`${name} ${index}`, created.body.lobbyCode));
   for (const player of players) expect((await player.join()).success).toBe(true);
   return players;
+}
+
+async function comeBack({ name, code, token }: Player) {
+  const player = new Player(name, code, token);
+  expect((await player.join()).success).toBe(true);
+  return player;
 }
 
 const allIn = (players: Player[], phase: string) => until(() => players.every(player => player.state.phase === phase), `Phase ${phase}`);
@@ -191,17 +199,61 @@ describe('Verbindungsabbrüche', () => {
     await allIn(players, 'completed');
   });
 
-  it('lässt Zurückgekehrte weiterspielen', async () => {
+  it('lässt Übersprungene nach der Rückkehr weiterspielen', async () => {
     const players = await lobby(6);
     await players[0].send('start-game');
     await allIn(players, 'operation_assignment');
-    players[2].drop();
-    await until(() => players[0].state.players[2].absent, 'gilt als weg');
-    players[2] = new Player(players[2].name, players[2].code, players[2].token);
-    await players[2].join();
-    await until(() => !players[0].state.players[2].absent, 'wieder da');
+    const [away] = players.splice(2, 1);
+    away.drop();
     await Promise.all(players.map(player => player.operate()));
     await allIn(players, 'voting');
+    expect(players[0].state.players[2].absent).toBe(true);
+    const back = await comeBack(away);
+    await until(() => !players[0].state.players[2].absent, 'wieder da');
+    await Promise.all(players.map(player => player.vote()));
+    expect(players[0].state.phase).toBe('voting');
+    await back.vote();
+    await allIn([...players, back], 'completed');
+  });
+
+  it('beendet die Abstimmung nicht, weil beim Reden alle Handys gesperrt sind', async () => {
+    const players = await lobby(6);
+    await players[0].send('start-game');
+    await allIn(players, 'operation_assignment');
+    await Promise.all(players.map(player => player.operate()));
+    await allIn(players, 'voting');
+    players.forEach(player => player.drop());
+    await pause(350);
+    for (let index = 0; index < players.length; index++) {
+      players[index] = await comeBack(players[index]);
+      expect(players[index].state.phase).toBe('voting');
+      await players[index].vote();
+      if (index === 0) await pause(400);
+    }
+    await allIn(players, 'completed');
+    expect(Object.keys(players[0].state.results!.votes)).toHaveLength(6);
+  });
+
+  it('wartet auch dann nicht ewig, wenn die meisten verschwinden', async () => {
+    const players = await lobby(5);
+    await players[0].send('start-game');
+    await allIn(players, 'operation_assignment');
+    players.splice(2).forEach(player => player.drop());
+    await Promise.all(players.map(player => player.operate()));
+    await until(() => players[0].state.phase === 'voting', 'Abstimmung', 4000);
+  });
+
+  it('gibt den Host nach der Runde weiter, wenn er schon während der Runde verschwand', async () => {
+    const players = await lobby(6);
+    await players[0].send('start-game');
+    await allIn(players, 'operation_assignment');
+    players.shift()!.drop();
+    await Promise.all(players.map(player => player.operate()));
+    await allIn(players, 'voting');
+    await Promise.all(players.map(player => player.vote()));
+    await allIn(players, 'completed');
+    await until(() => players[0].state.me.isHost, 'neuer Host');
+    expect((await players[0].send('return-to-lobby')).success).toBe(true);
   });
 
   it('wartet nicht auf jemanden, der die Runde verlässt', async () => {

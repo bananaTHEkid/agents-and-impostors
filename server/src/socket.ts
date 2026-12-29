@@ -1,4 +1,5 @@
 import { Server as HttpServer } from 'http';
+import { Database } from 'sqlite';
 import { Server, Socket } from 'socket.io';
 import { getDB, withTransaction } from './db/db';
 import { GameError } from './game-logic/types';
@@ -7,20 +8,49 @@ import * as presence from './presence';
 import { allowedOrigins } from './utils/origins';
 import { generateLobbyToken, verifyLobbyToken } from './utils/auth';
 
-/** So lange wartet eine Runde auf jemanden, der die Verbindung verloren hat. */
+/** So lange wartet das Spiel auf jemanden, der die Verbindung verloren hat. */
 const AWAY_AFTER_MS = Number(process.env.AWAY_AFTER_MS) || 60_000;
+/** Fehlen die meisten, reden sie wohl noch bei gesperrtem Handy. Dann wartet die Runde länger. */
+const MOST_AWAY_AFTER_MS = 10 * AWAY_AFTER_MS;
 /** So lange bleibt eine Lobby bestehen, in der niemand mehr verbunden ist. */
-const DESERTED_AFTER_MS = Number(process.env.DESERTED_AFTER_MS) || 15 * 60_000;
+const DESERTED_AFTER_MS = Number(process.env.DESERTED_AFTER_MS) || 2 * 60 * 60_000;
 
 interface Seat { lobbyId: string; username: string }
 type Reply = (response: Record<string, unknown>) => void;
 
 let io: Server;
 
-/** Schickt jedem verbundenen Spieler seinen vollständigen, aktuellen Zustand. */
-async function broadcast(lobbyId: string) {
+const logFailure = (error: unknown) => console.error('Hintergrundaktion fehlgeschlagen:', error);
+
+/** Überspringt, wer zu lange fehlt, und merkt vor, wann wieder nachzusehen ist. */
+async function skipMissing(db: Database, lobbyId: string) {
+  presence.clearTimer(lobbyId, 'missing');
+  for (;;) {
+    const { missing, waitingFor, mostAreDone } =
+      await lobbyService.findMissing(db, lobbyId, name => presence.isConnected(lobbyId, name));
+    const waitingSince = presence.waitingSince(lobbyId, waitingFor);
+    if (!missing.length) return;
+
+    const patience = mostAreDone ? AWAY_AFTER_MS : MOST_AWAY_AFTER_MS;
+    const wait = (name: string) => Math.max(presence.awaySince(lobbyId, name), waitingSince) + patience - Date.now();
+    const overdue = missing.filter(name => wait(name) <= 0);
+    if (!overdue.length) {
+      presence.setTimer(lobbyId, 'missing', Math.min(...missing.map(wait)), () => { update(lobbyId).catch(logFailure); });
+      return;
+    }
+    // Danach kann eine neue Phase laufen, deshalb von vorn prüfen.
+    for (const name of overdue) await lobbyService.markAbsent(db, lobbyId, name);
+  }
+}
+
+/** Bringt die Lobby auf den neuesten Stand und schickt jedem Spieler seinen vollständigen Zustand. */
+async function update(lobbyId: string) {
   await withTransaction(async db => {
-    if (!(await db.get('SELECT id FROM lobbies WHERE id = ?', [lobbyId]))) return;
+    if (!(await db.get('SELECT id FROM lobbies WHERE id = ?', [lobbyId]))) {
+      presence.forget(lobbyId);
+      return;
+    }
+    await skipMissing(db, lobbyId);
     const states = await lobbyService.buildStates(db, lobbyId, name => presence.isConnected(lobbyId, name));
     for (const state of states) {
       const socketId = presence.getSocketId(lobbyId, state.me.username);
@@ -29,28 +59,25 @@ async function broadcast(lobbyId: string) {
   });
 }
 
-const logFailure = (error: unknown) => console.error('Hintergrundaktion fehlgeschlagen:', error);
-
-/** Startet die Fristen für einen Platz, an dem gerade niemand verbunden ist. */
-export function watchAbsence({ lobbyId, username }: Seat) {
-  presence.onStillAway(lobbyId, username, AWAY_AFTER_MS, () => {
-    withTransaction(async db => {
-      if (presence.isConnected(lobbyId, username)) return;
-      if (await db.get('SELECT id FROM lobbies WHERE id = ?', [lobbyId])) await lobbyService.markAbsent(db, lobbyId, username);
-    }).then(() => broadcast(lobbyId)).catch(logFailure);
-  });
+/** Löscht die Lobby, wenn lange niemand zurückkommt. */
+export function watchDeserted(lobbyId: string) {
   if (presence.lobbyHasConnections(lobbyId)) return;
-  presence.onLobbyDeserted(lobbyId, DESERTED_AFTER_MS, () => {
+  presence.setTimer(lobbyId, 'deserted', DESERTED_AFTER_MS, () => {
     withTransaction(async db => {
-      if (!presence.lobbyHasConnections(lobbyId)) await lobbyService.deleteLobby(db, lobbyId);
+      if (presence.lobbyHasConnections(lobbyId)) return;
+      await lobbyService.deleteLobby(db, lobbyId);
+      presence.forget(lobbyId);
     }).catch(logFailure);
   });
 }
 
 /** Nach einem Serverneustart ist zunächst niemand verbunden. */
 async function watchExistingLobbies() {
-  const seats: Seat[] = await getDB().all('SELECT lobby_id AS lobbyId, username FROM players');
-  seats.forEach(watchAbsence);
+  const lobbies: { id: string }[] = await getDB().all('SELECT id FROM lobbies');
+  for (const { id } of lobbies) {
+    watchDeserted(id);
+    await update(id);
+  }
 }
 
 export async function setupSocket(server: HttpServer) {
@@ -72,13 +99,14 @@ export async function setupSocket(server: HttpServer) {
         try {
           answer({ success: true, ...(await action(data ?? {})) });
           const lobbyId = seat?.lobbyId ?? lobbyBefore;
-          if (lobbyId) await broadcast(lobbyId);
+          if (lobbyId) await update(lobbyId);
         } catch (error) {
-          if (!(error instanceof GameError)) console.error(`Fehler bei ${event}:`, error);
-          answer({
-            success: false,
-            error: error instanceof GameError ? error.message : 'Das hat nicht geklappt. Versuche es noch einmal.',
-          });
+          if (error instanceof GameError) {
+            answer({ success: false, error: error.message });
+          } else {
+            console.error(`Fehler bei ${event}:`, error);
+            answer({ success: false, temporary: true, error: 'Das hat nicht geklappt. Versuche es noch einmal.' });
+          }
         }
       });
     };
@@ -94,7 +122,7 @@ export async function setupSocket(server: HttpServer) {
     const releaseSeat = () => {
       const left = seat;
       seat = null;
-      if (left && presence.disconnect(left.lobbyId, left.username, socket.id)) watchAbsence(left);
+      if (left && presence.disconnect(left.lobbyId, left.username, socket.id)) watchDeserted(left.lobbyId);
     };
 
     on('join-lobby', async ({ username, lobbyCode, accessToken }) => {
@@ -145,7 +173,7 @@ export async function setupSocket(server: HttpServer) {
     socket.on('disconnect', () => {
       const lobbyId = seat?.lobbyId;
       releaseSeat();
-      if (lobbyId) broadcast(lobbyId).catch(logFailure);
+      if (lobbyId) update(lobbyId).catch(logFailure);
     });
   });
 

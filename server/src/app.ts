@@ -5,7 +5,7 @@ import rateLimit from 'express-rate-limit';
 import { getDB, withTransaction } from './db/db';
 import { GameError } from './game-logic/types';
 import * as lobbyService from './lobby-manager/lobbyService';
-import { watchAbsence } from './socket';
+import { watchDeserted } from './socket';
 import { generateLobbyToken } from './utils/auth';
 import { allowedOrigins } from './utils/origins';
 
@@ -62,7 +62,7 @@ app.post('/create-lobby', async (req: Request, res: Response): Promise<void> => 
   try {
     const { lobbyId, lobbyCode, username } = await withTransaction(db => lobbyService.createLobby(db, req.body?.username));
     // Der Ersteller verbindet sich gleich danach. Tut er es nicht, räumt die Frist auf.
-    watchAbsence({ lobbyId, username });
+    watchDeserted(lobbyId);
     res.json({ lobbyCode, username, accessToken: generateLobbyToken(lobbyId, username, lobbyCode) });
   } catch (error) {
     if (error instanceof GameError) {

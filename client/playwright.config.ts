@@ -29,14 +29,13 @@ if (!process.env.CI) {
  */
 export default defineConfig({
   testDir: './src/__tests__/e2e',
-  // E2E tests share the server's SQLite database and reset it between scenarios.
-  fullyParallel: false,
+  // Every test opens its own lobby, so tests do not get in each other's way.
+  fullyParallel: true,
   /* Fail the build on CI if you accidentally left test.only in the source code. */
   forbidOnly: !!process.env.CI,
   /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
-  /* Opt out of parallel tests on CI. */
-  workers: 1,
+  workers: 2,
   /* Reporter to use. See https://playwright.dev/docs/test-reporters */
   reporter: process.env.CI ? [['html'], ['github']] : 'html',
   
@@ -77,6 +76,9 @@ export default defineConfig({
       env: {
         PORT: SERVER_PORT,
         NODE_ENV: 'development',
+        CLIENT_ORIGIN: CLIENT_URL,
+        // Skip missing players sooner than the 60 seconds of a real game.
+        AWAY_AFTER_MS: '4000',
       },
     },
     
